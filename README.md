@@ -243,8 +243,7 @@ IT_Assistant/
 ├── .env.example                 # All required environment variables
 ├── requirements.txt             # Python dependencies
 ├── Dockerfile                   # Full python:3.11 image (kaleido requires system libs)
-├── railway.toml                 # Railway configuration
-└── CLAUDE.md                    # Full architecture and decisions log
+└── railway.toml                 # Railway configuration
 ```
 
 ---
