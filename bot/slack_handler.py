@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import threading
@@ -8,6 +9,8 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 from bot.agent import run as agent_run
 from bot.conversation_manager import conversation_manager
 from db import incidents as db
+
+logger = logging.getLogger(__name__)
 
 app = App(token=os.environ["SLACK_BOT_TOKEN"])
 
@@ -40,8 +43,12 @@ def _upload_chart(channel: str, chart_path: str, chart_title: str, chart_id: str
         if thread_ts:
             kwargs["thread_ts"] = thread_ts
         app.client.files_upload_v2(**kwargs)
-    except Exception as e:
-        print(f"[chart_upload] Failed to upload chart PNG: {e}")
+    except Exception:
+        logger.error(
+            "Failed to upload chart PNG",
+            extra={"event": "slack.upload_failed", "channel": channel, "chart_id": chart_id},
+            exc_info=True,
+        )
     finally:
         # Delete PNG immediately — once uploaded to Slack it's no longer needed
         try:
@@ -61,8 +68,12 @@ def _upload_chart(channel: str, chart_path: str, chart_title: str, chart_id: str
             if thread_ts:
                 msg_kwargs["thread_ts"] = thread_ts
             app.client.chat_postMessage(**msg_kwargs)
-        except Exception as e:
-            print(f"[chart_upload] Failed to post interactive URL: {e}")
+        except Exception:
+            logger.error(
+                "Failed to post interactive chart URL",
+                extra={"event": "slack.interactive_url_post_failed", "channel": channel, "chart_id": chart_id},
+                exc_info=True,
+            )
 
         # Delete HTML after 10 minutes — long enough to view, frees /tmp space
         html_path = Path(f"/tmp/charts/{chart_id}.html")

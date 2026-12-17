@@ -6,7 +6,11 @@ load_dotenv()
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from bot.slack_handler import start_socket_mode
+from observability import logging_setup, tracing
 import threading
+
+logging_setup.init()
+tracing.init()
 
 app = FastAPI()
 

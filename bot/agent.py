@@ -1,9 +1,11 @@
 import os
 import json
+import time
 from typing import Optional, Tuple
 from anthropic import Anthropic
 from bot.tools import TOOL_REGISTRY
 from bot.conversation_manager import conversation_manager
+from observability import tracing
 
 client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 
@@ -359,11 +361,25 @@ def _execute_tool(name: str, inputs: dict) -> str:
     fn = TOOL_REGISTRY.get(name)
     if not fn:
         return json.dumps({"error": f"Unknown tool: {name}"})
+    start_ns = time.time_ns()
     try:
         result = fn(**inputs)
+        tracing.log_tool_call(name, inputs, result, time.time_ns() - start_ns, error=None)
         return json.dumps(result, default=str)
     except Exception as e:
+        tracing.log_tool_call(name, inputs, None, time.time_ns() - start_ns, error=e)
         return json.dumps({"error": str(e)})
+
+
+def _summarize_llm_output(response) -> str:
+    """Compact text summary of an LLM turn — real text, or which tool(s) it chose."""
+    parts = []
+    for block in response.content:
+        if getattr(block, "type", None) == "text":
+            parts.append(block.text)
+        elif getattr(block, "type", None) == "tool_use":
+            parts.append(f"[tool_use: {block.name}]")
+    return "\n".join(parts)
 
 
 def run(user_message: str, thread_id: Optional[str] = None) -> Tuple[str, Optional[str], Optional[str]]:
@@ -377,6 +393,8 @@ def run(user_message: str, thread_id: Optional[str] = None) -> Tuple[str, Option
         chart_path — absolute path to PNG for Slack inline upload (None if no chart)
         chart_id   — UUID for interactive HTML URL at /charts/{chart_id} (None if no chart)
     """
+    tracing.start_turn(thread_id, user_message)
+
     # Load conversation buffer for this thread
     messages = []
     if thread_id:
@@ -388,6 +406,10 @@ def run(user_message: str, thread_id: Optional[str] = None) -> Tuple[str, Option
     # Save user message to memory
     if thread_id:
         conversation_manager.save_message(thread_id, "user", user_message)
+
+    # Tracks how much of `messages` has already been logged as LLM span input,
+    # so each span only carries what's new since the previous model call.
+    _logged_len = 0
 
     # Track the primary tool used in this turn (first tool called)
     primary_tool: Optional[str] = None
@@ -421,6 +443,7 @@ def run(user_message: str, thread_id: Optional[str] = None) -> Tuple[str, Option
             )
 
     while True:
+        llm_start_ns = time.time_ns()
         response = client.messages.create(
             model=current_model,
             max_tokens=8192,
@@ -428,6 +451,16 @@ def run(user_message: str, thread_id: Optional[str] = None) -> Tuple[str, Option
             tools=TOOL_DEFINITIONS,
             messages=messages,
         )
+        tracing.log_llm_call(
+            incremental_input=messages[_logged_len:],
+            response_text=_summarize_llm_output(response),
+            model=current_model,
+            input_tokens=response.usage.input_tokens,
+            output_tokens=response.usage.output_tokens,
+            duration_ns=time.time_ns() - llm_start_ns,
+            finish_reason=response.stop_reason,
+        )
+        _logged_len = len(messages)
 
         # Claude is done — save assistant message and return
         if response.stop_reason == "end_turn":
@@ -438,6 +471,7 @@ def run(user_message: str, thread_id: Optional[str] = None) -> Tuple[str, Option
                     break
             final_text = final_text or "I couldn't generate a response. Please try again."
             _save_assistant(final_text)
+            tracing.conclude_turn(final_text)
             return final_text, chart_path, chart_id
 
         # Claude wants to use tools
@@ -504,8 +538,10 @@ def run(user_message: str, thread_id: Optional[str] = None) -> Tuple[str, Option
         elif response.stop_reason == "max_tokens":
             msg = "The response was too long to complete. Try a more specific query or a shorter time range."
             _save_assistant(msg)
+            tracing.conclude_turn(msg, status_code=206)
             return msg, None, None
         else:
             msg = "Unexpected response from AI. Please try again."
             _save_assistant(msg)
+            tracing.conclude_turn(msg, status_code=500)
             return msg, None, None
